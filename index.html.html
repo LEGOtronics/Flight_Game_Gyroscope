@@ -1,0 +1,605 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>ESP32 Plane Game</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f4f7fb;
+    --fg: #1d2630;
+    --panel: #ffffff;
+    --accent: #2b7de9;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #0f141a;
+      --fg: #e6edf3;
+      --panel: #18202a;
+      --accent: #58a6ff;
+    }
+  }
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+    --bg: #0f141a;
+    --fg: #e6edf3;
+    --panel: #18202a;
+    --accent: #58a6ff;
+  }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--fg);
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    min-height: 100vh;
+    padding: 12px;
+    box-sizing: border-box;
+  }
+  h1 { font-size: 1.3rem; margin: 8px 0; }
+  #hud {
+    display: flex;
+    gap: 16px;
+    flex-wrap: wrap;
+    justify-content: center;
+    margin-bottom: 8px;
+    font-size: 0.95rem;
+  }
+  #hud span { background: var(--panel); padding: 4px 10px; border-radius: 8px; }
+  canvas {
+    width: 100%;
+    max-width: 720px;
+    aspect-ratio: 16 / 9;
+    border-radius: 12px;
+    box-shadow: 0 4px 16px rgba(0,0,0,0.15);
+  }
+  #controls {
+    display: flex;
+    gap: 10px;
+    margin-top: 12px;
+    flex-wrap: wrap;
+    justify-content: center;
+  }
+  button {
+    padding: 10px 16px;
+    border: none;
+    border-radius: 8px;
+    background: var(--accent);
+    color: white;
+    font-size: 1rem;
+    cursor: pointer;
+  }
+  button:disabled { opacity: 0.5; cursor: default; }
+  #status { font-size: 0.9rem; margin-top: 8px; opacity: 0.8; text-align: center; }
+  select {
+    padding: 8px;
+    border-radius: 8px;
+    font-size: 0.95rem;
+  }
+</style>
+</head>
+<body>
+  <h1>✈️ ESP32 Plane Game</h1>
+
+  <div id="hud">
+    <span>Score: <b id="score">0</b></span>
+    <span>Best: <b id="best">0</b></span>
+    <span>Pitch: <b id="pitchVal">0</b>°</span>
+    <span>Roll: <b id="rollVal">0</b>°</span>
+  </div>
+
+  <canvas id="game" width="720" height="405"></canvas>
+
+  <div id="controls">
+    <button id="connectBtn">Connect ESP32-C3</button>
+    <select id="inputMode">
+      <option value="keyboard">Keyboard (test)</option>
+      <option value="serial">ESP32 (Web Serial)</option>
+      <option value="wifi">ESP32 (Wi-Fi)</option>
+    </select>
+    <input id="espIp" placeholder="ESP32 IP, e.g. 192.168.1.50" style="padding:8px;border-radius:8px;width:210px;font-size:0.95rem;">
+    <button id="startBtn">Start</button>
+  </div>
+  <div id="status">Choose a mode, then press Start. Keyboard: arrow keys steer.</div>
+
+<script>
+// ---------- Canvas and state ----------
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
+const W = canvas.width, H = canvas.height;
+
+const $ = id => document.getElementById(id);
+const scoreEl = $("score"), bestEl = $("best");
+const pitchEl = $("pitchVal"), rollEl = $("rollVal");
+const statusEl = $("status");
+
+let best = Number(localStorage.getItem("planeBest") || 0); // per-browser convenience only
+bestEl.textContent = best;
+
+// Sensitivity: tilt (degrees) that counts as full input. Smaller = more sensitive.
+const PITCH_FULL_SCALE = 15;  // degrees of tilt for full pitch input (higher = less sensitive)
+const ROLL_FULL_SCALE = 25;   // degrees of tilt for full roll input
+const INPUT_RANGE = 25;       // internal pitch/roll range
+const CLIMB_SPEED = 0.12;     // px per frame per unit of pitch
+const GRAVITY = 0.8;          // px per frame downward pull when level
+
+// World layout
+const BLOCK = 24;             // size of one Minecraft-style block (px)
+const GROUND_H = 48;          // grass + dirt ground height (px)
+const OBSTACLE_W = 48;        // two blocks wide
+const GAP = 130;              // vertical gap the plane must fly through
+const SCROLL_SPEED = 160;     // px per second
+const SPAWN_EVERY = 2.0;      // seconds between obstacles
+
+const plane = { x: 140, y: H / 2, vy: 0, angle: 0 };
+let obstacles = [];
+let clouds = [];
+let score = 0;
+let running = false;
+let over = false;
+let spawnTimer = 0;
+let lastTime = 0;
+
+// Tilt input in degrees. pitch: nose up (+) / down (-). roll: right (+) / left (-).
+let pitch = 0, roll = 0;
+let smoothPitch = 0;   // eased pitch used for movement, so motion is not jerky
+let propAngle = 0;     // propeller rotation, advanced only while flying
+const keys = { up: false, down: false, left: false, right: false };
+
+// ---------- Input: keyboard ----------
+window.addEventListener("keydown", e => {
+  if (e.key === "ArrowUp") keys.up = true;
+  if (e.key === "ArrowDown") keys.down = true;
+  if (e.key === "ArrowLeft") keys.left = true;
+  if (e.key === "ArrowRight") keys.right = true;
+  if (["ArrowUp","ArrowDown","ArrowLeft","ArrowRight"].includes(e.key)) e.preventDefault();
+});
+window.addEventListener("keyup", e => {
+  if (e.key === "ArrowUp") keys.up = false;
+  if (e.key === "ArrowDown") keys.down = false;
+  if (e.key === "ArrowLeft") keys.left = false;
+  if (e.key === "ArrowRight") keys.right = false;
+});
+
+function readKeyboard() {
+  pitch = (keys.up ? INPUT_RANGE : 0) - (keys.down ? INPUT_RANGE : 0);
+  roll  = (keys.right ? INPUT_RANGE : 0) - (keys.left ? INPUT_RANGE : 0);
+}
+
+// ---------- Input: ESP32-C3 over Web Serial ----------
+let port = null;
+let reader = null;
+let serialOpen = false;
+let serialBuffer = "";
+
+async function connectSerial() {
+  if (!("serial" in navigator)) {
+    statusEl.textContent = "Web Serial is not supported here. Use Chrome or Edge.";
+    return;
+  }
+  try {
+    port = await navigator.serial.requestPort();
+    await port.open({ baudRate: 115200 });
+    serialOpen = true;
+    statusEl.textContent = "Connected to ESP32-C3. Tilt the board to fly.";
+    readSerialLoop();
+  } catch (err) {
+    statusEl.textContent = "Connection failed: " + err.message;
+  }
+}
+
+async function readSerialLoop() {
+  const decoder = new TextDecoderStream();
+  port.readable.pipeTo(decoder.writable).catch(() => {});
+  reader = decoder.readable.getReader();
+  try {
+    while (serialOpen) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      serialBuffer += value;
+      let idx;
+      while ((idx = serialBuffer.indexOf("\n")) >= 0) {
+        const line = serialBuffer.slice(0, idx).trim();
+        serialBuffer = serialBuffer.slice(idx + 1);
+        parseTiltLine(line);
+      }
+    }
+  } catch (err) {
+    statusEl.textContent = "Serial read error: " + err.message;
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+// Expected format from the ESP32-C3: "pitch,roll\n", e.g. "-1.8,4.0"
+function parseTiltLine(line) {
+  const parts = line.split(",");
+  if (parts.length !== 2) return;
+  const p = parseFloat(parts[0]);
+  const r = parseFloat(parts[1]);
+  if (Number.isFinite(p) && Number.isFinite(r)) {
+    const pn = Math.max(-1, Math.min(1, p / PITCH_FULL_SCALE));
+    const rn = Math.max(-1, Math.min(1, r / ROLL_FULL_SCALE));
+    pitch = pn * INPUT_RANGE;
+    roll = rn * INPUT_RANGE;
+  }
+}
+
+// ---------- Input: ESP32-C3 over Wi-Fi ----------
+let wifiActive = false;
+let wifiOk = false;
+
+async function startWifi() {
+  const ip = $("espIp").value.trim();
+  if (!ip) {
+    statusEl.textContent = "Enter the ESP32 IP address first (shown in Serial Monitor).";
+    return;
+  }
+  wifiActive = true;
+  wifiOk = false;
+  statusEl.textContent = `Connecting to http://${ip}/tilt ...`;
+  pollWifi(ip);
+}
+
+async function pollWifi(ip) {
+  while (wifiActive) {
+    try {
+      const res = await fetch(`http://${ip}/tilt?t=${Date.now()}`, { cache: "no-store" });
+      const text = (await res.text()).trim();
+      parseTiltLine(text);
+      if (!wifiOk) {
+        wifiOk = true;
+        statusEl.textContent = "Connected over Wi-Fi. Tilt the board to fly.";
+      }
+    } catch (err) {
+      wifiOk = false;
+      statusEl.textContent = "Wi-Fi read failed. Check the IP and that the laptop and ESP32 are on the same network.";
+      await new Promise(r => setTimeout(r, 500));
+      continue;
+    }
+    await new Promise(r => setTimeout(r, 20));  // about 50 requests per second
+  }
+}
+
+// ---------- Clouds (decoration) ----------
+function makeCloud(startX) {
+  return {
+    x: startX !== undefined ? startX : Math.random() * W,
+    y: 30 + Math.random() * (H * 0.45),
+    s: 0.7 + Math.random() * 0.8,
+    speed: 12 + Math.random() * 18
+  };
+}
+
+function initClouds() {
+  clouds = [];
+  for (let i = 0; i < 6; i++) clouds.push(makeCloud());
+}
+
+function updateClouds(dt) {
+  for (const c of clouds) {
+    c.x -= c.speed * dt;
+    if (c.x < -120) Object.assign(c, makeCloud(W + 120));
+  }
+}
+
+function drawCloud(c) {
+  ctx.save();
+  ctx.translate(c.x, c.y);
+  ctx.scale(c.s, c.s);
+  ctx.fillStyle = "rgba(255,255,255,0.92)";
+  ctx.beginPath();
+  ctx.arc(0, 0, 22, 0, Math.PI * 2);
+  ctx.arc(26, -8, 28, 0, Math.PI * 2);
+  ctx.arc(54, 0, 22, 0, Math.PI * 2);
+  ctx.arc(26, 8, 20, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+}
+
+// ---------- Block obstacles (Minecraft style) ----------
+function spawnObstacle() {
+  const center = 110 + Math.random() * (H - GROUND_H - 220);
+  obstacles.push({
+    x: W + 20,
+    gapTop: center - GAP / 2,
+    gapBottom: center + GAP / 2,
+    passed: false
+  });
+}
+
+function drawDirt(x, y, w, h) {
+  ctx.fillStyle = "#8b5a2b";
+  ctx.fillRect(x, y, w, h);
+  // speckles so the dirt looks like blocks, not flat color
+  ctx.fillStyle = "#6e4420";
+  const seed = Math.abs(Math.floor(x * 7 + y * 13));
+  for (let i = 0; i < 4; i++) {
+    const px = ((seed * (i + 3) * 17) % Math.max(1, w - 6)) + 3;
+    const py = ((seed * (i + 5) * 11) % Math.max(1, h - 6)) + 3;
+    ctx.fillRect(x + px, y + py, 3, 3);
+  }
+  ctx.strokeStyle = "rgba(0,0,0,0.25)";
+  ctx.lineWidth = 1;
+  ctx.strokeRect(x + 0.5, y + 0.5, w - 1, h - 1);
+}
+
+function drawGrassTop(x, y, w, h) {
+  drawDirt(x, y, w, h);
+  ctx.fillStyle = "#5cb338";
+  ctx.fillRect(x, y, w, 8);
+  ctx.fillStyle = "#3d8b22";
+  ctx.fillRect(x, y + 8, w, 2);
+}
+
+function drawGrassBottom(x, y, w, h) {
+  drawDirt(x, y, w, h);
+  ctx.fillStyle = "#5cb338";
+  ctx.fillRect(x, y + h - 8, w, 8);
+  ctx.fillStyle = "#3d8b22";
+  ctx.fillRect(x, y + h - 10, w, 2);
+}
+
+function drawObstacle(o) {
+  const groundTop = H - GROUND_H;
+
+  // Bottom stack: rises from the ground up to the bottom edge of the gap
+  for (let y = o.gapBottom; y < groundTop; y += BLOCK) {
+    const h = Math.min(BLOCK, groundTop - y);
+    for (let cx = o.x; cx < o.x + OBSTACLE_W; cx += BLOCK) {
+      if (y === o.gapBottom) drawGrassTop(cx, y, BLOCK, h);
+      else drawDirt(cx, y, BLOCK, h);
+    }
+  }
+
+  // Top stack: hangs from the ceiling down to the top edge of the gap
+  for (let y = o.gapTop - BLOCK; y + BLOCK > 0; y -= BLOCK) {
+    const top = Math.max(0, y);
+    const h = (y + BLOCK) - top;
+    for (let cx = o.x; cx < o.x + OBSTACLE_W; cx += BLOCK) {
+      if (y === o.gapTop - BLOCK) drawGrassBottom(cx, top, BLOCK, h);
+      else drawDirt(cx, top, BLOCK, h);
+    }
+  }
+}
+
+function drawGround() {
+  const groundTop = H - GROUND_H;
+  for (let cx = 0; cx < W; cx += BLOCK) {
+    drawGrassTop(cx, groundTop, BLOCK, BLOCK + 0);
+    drawDirt(cx, groundTop + BLOCK, BLOCK, GROUND_H - BLOCK);
+  }
+}
+
+// ---------- Game logic ----------
+function resetGame() {
+  plane.y = H / 2;
+  plane.vy = 0;
+  obstacles = [];
+  score = 0;
+  spawnTimer = 0;
+  over = false;
+  scoreEl.textContent = score;
+}
+
+function update(dt) {
+  // Ease the raw tilt so bursts of serial data don't cause jumps
+  smoothPitch += (pitch - smoothPitch) * (1 - Math.exp(-dt * 10));
+
+  // Pitch controls vertical speed. Gravity pulls down when level.
+  const targetVy = GRAVITY - smoothPitch * CLIMB_SPEED;
+  plane.vy += (targetVy - plane.vy) * (1 - Math.exp(-dt * 6));
+  plane.y += plane.vy * dt * 60;
+
+  // Nose tilts smoothly toward the target angle
+  const targetAngle = Math.max(-0.6, Math.min(0.6, -smoothPitch * Math.PI / 180));
+  plane.angle += (targetAngle - plane.angle) * (1 - Math.exp(-dt * 10));
+
+  // Roll gives a little horizontal drift
+  plane.x += roll * 0.6 * dt * 60 * 0.3;
+  plane.x = Math.max(60, Math.min(W * 0.5, plane.x));
+
+  // Obstacles scroll left
+  for (const o of obstacles) o.x -= SCROLL_SPEED * dt;
+  obstacles = obstacles.filter(o => o.x + OBSTACLE_W > -10);
+
+  spawnTimer += dt;
+  if (spawnTimer >= SPAWN_EVERY) {
+    spawnTimer = 0;
+    spawnObstacle();
+  }
+
+  // Plane hitbox (approximate)
+  const pl = plane.x - 18, pr = plane.x + 30;
+  const pt = plane.y - 8, pb = plane.y + 8;
+
+  for (const o of obstacles) {
+    if (!o.passed && o.x + OBSTACLE_W < plane.x) {
+      o.passed = true;
+      score++;
+      scoreEl.textContent = score;
+    }
+    const overlapX = pr > o.x && pl < o.x + OBSTACLE_W;
+    // Top stack covers y < gapTop; bottom stack covers y > gapBottom
+    if (overlapX && (pt < o.gapTop || pb > o.gapBottom)) {
+      endGame();
+      return;
+    }
+  }
+
+  // Ground and ceiling
+  if (plane.y > H - GROUND_H - 8 || plane.y < 8) endGame();
+}
+
+function endGame() {
+  if (over) return;
+  over = true;
+  running = false;
+  if (score > best) {
+    best = score;
+    localStorage.setItem("planeBest", best);
+    bestEl.textContent = best;
+  }
+  statusEl.textContent = `Crash! Score ${score}. Press Start to fly again.`;
+}
+
+// ---------- Drawing ----------
+function drawSky() {
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, "#7ccaf5");
+  g.addColorStop(1, "#d9f2ff");
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, W, H);
+}
+
+function drawPlane() {
+  ctx.save();
+  ctx.translate(plane.x, plane.y);
+  ctx.rotate(plane.angle);
+
+  const orange = "#e8602c";
+  const darkOrange = "#b8461a";
+
+  // Main wing (swept, behind the fuselage)
+  ctx.fillStyle = darkOrange;
+  ctx.beginPath();
+  ctx.moveTo(12, -5);
+  ctx.lineTo(-6, -5);
+  ctx.lineTo(-14, -22);
+  ctx.lineTo(2, -22);
+  ctx.closePath();
+  ctx.fill();
+
+  // Tail fin (vertical stabilizer)
+  ctx.fillStyle = orange;
+  ctx.beginPath();
+  ctx.moveTo(-20, -4);
+  ctx.lineTo(-27, -4);
+  ctx.lineTo(-30, -18);
+  ctx.lineTo(-24, -18);
+  ctx.closePath();
+  ctx.fill();
+
+  // Horizontal stabilizer
+  ctx.beginPath();
+  ctx.moveTo(-20, -1);
+  ctx.lineTo(-33, -7);
+  ctx.lineTo(-33, -4);
+  ctx.lineTo(-20, 2);
+  ctx.closePath();
+  ctx.fill();
+
+  // Fuselage: rounded nose, tapered tail
+  ctx.beginPath();
+  ctx.moveTo(34, 0);
+  ctx.quadraticCurveTo(30, -7, 10, -7);
+  ctx.lineTo(-22, -4);
+  ctx.lineTo(-30, -1);
+  ctx.lineTo(-30, 1);
+  ctx.lineTo(-22, 4);
+  ctx.lineTo(10, 7);
+  ctx.quadraticCurveTo(30, 7, 34, 0);
+  ctx.closePath();
+  ctx.fill();
+
+  // White stripe along the fuselage
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(-18, -1.5, 30, 3);
+
+  // Cockpit canopy
+  ctx.fillStyle = "#bfe9ff";
+  ctx.beginPath();
+  ctx.ellipse(8, -6, 7, 3.5, 0, Math.PI, 0);
+  ctx.fill();
+  ctx.strokeStyle = "#1d2630";
+  ctx.lineWidth = 1;
+  ctx.stroke();
+
+  // Engine cowl
+  ctx.fillStyle = "#333";
+  ctx.beginPath();
+  ctx.arc(33, 0, 4, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Spinning propeller: blade width shrinks and grows to show rotation
+  const t = propAngle;
+  const bladeHalf = 14 * Math.abs(Math.cos(t)) + 2;
+  ctx.fillStyle = "rgba(40, 40, 40, 0.55)";
+  ctx.beginPath();
+  ctx.ellipse(38, 0, 2.5, bladeHalf, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.restore();
+}
+
+function draw() {
+  ctx.clearRect(0, 0, W, H);
+  drawSky();
+  clouds.forEach(drawCloud);
+  obstacles.forEach(drawObstacle);
+  drawGround();
+  drawPlane();
+
+  if (!running) {
+    ctx.fillStyle = "rgba(0,0,0,0.35)";
+    ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = "#fff";
+    ctx.font = "bold 28px system-ui, sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText(over ? "Crashed!" : "Ready to fly", W / 2, H / 2 - 10);
+    ctx.font = "18px system-ui, sans-serif";
+    ctx.fillText("Press Start", W / 2, H / 2 + 24);
+    ctx.textAlign = "left";
+  }
+}
+
+// ---------- Main loop ----------
+function loop(ts) {
+  const dt = Math.min(0.05, (ts - lastTime) / 1000 || 0);
+  lastTime = ts;
+
+  if ($("inputMode").value === "keyboard") readKeyboard();
+
+  pitchEl.textContent = pitch.toFixed(0);
+  rollEl.textContent = roll.toFixed(0);
+
+  // Freeze clouds and propeller after a crash; they keep moving while idle and flying
+  if (!over) updateClouds(dt);
+  if (running) {
+    propAngle += dt * 25;
+    update(dt);
+  }
+  draw();
+  requestAnimationFrame(loop);
+}
+
+// ---------- UI wiring ----------
+$("connectBtn").addEventListener("click", () => {
+  if ($("inputMode").value === "wifi") startWifi();
+  else connectSerial();
+});
+
+$("startBtn").addEventListener("click", () => {
+  resetGame();
+  running = true;
+  statusEl.textContent = $("inputMode").value === "keyboard"
+    ? "Flying. Arrow keys steer."
+    : "Flying. Tilt the board to steer.";
+});
+
+$("inputMode").addEventListener("change", () => {
+  const mode = $("inputMode").value;
+  $("connectBtn").disabled = (mode === "keyboard");
+  if (mode !== "wifi") wifiActive = false;
+  $("connectBtn").textContent = mode === "wifi" ? "Connect to ESP32 (Wi-Fi)" : "Connect ESP32-C3";
+});
+$("connectBtn").disabled = true;
+
+initClouds();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
