@@ -1,3 +1,8 @@
+
+## 🎮 Game Preview
+[![Flight Game Preview](preview.png)](https://legotronics.github.io/Flight_Game_Gyroscope/)
+[![Live Demo](https://img.shields.io/badge/Play-Live%20Demo-blue?style=for-the-badge)](https://legotronics.github.io/Flight_Game_Gyroscope/)
+
 # ESP32 Plane Game
 
 A tilt-controlled plane game. An ESP32-C3 reads an MPU6050 motion sensor, works out pitch and roll, and sends the angles to a browser game over **Wi-Fi** or **USB**. Tilt the board to fly through the gaps between Minecraft-style dirt-block stacks.
