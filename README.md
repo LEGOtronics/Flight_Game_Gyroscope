@@ -178,15 +178,11 @@ Flight_game_gyro_WiFi/
 <table>
   <tr>
     <td align="center">
-      <img src="hardware/photos/assembled_front.jpg" width="220">
-      <br>Front view
-    </td>
-    <td align="center">
-      <img src="hardware/photos/assembled_side.jpg" width="220">
+      <img src="assembled_side.jpeg" width="220">
       <br>Side view
     </td>
     <td align="center">
-      <img src="hardware/photos/assembled_top.jpg" width="220">
+      <img src="assembled_front.jpeg" width="220">
       <br>Top view
     </td>
   </tr>
