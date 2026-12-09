@@ -174,6 +174,9 @@ Flight_game_gyro_WiFi/
 └── wiring.png                # wiring diagram
 ```
 
-## License
+## 🛠️ Hardware Reference
+[![Hardware Reference](assembled_front.jpeg)](https://legotronics.github.io/Flight_Game_Gyroscope/)
+[![Hardware Reference](assembled_side.jpeg)](https://legotronics.github.io/Flight_Game_Gyroscope/)
 
+## License
 Free to use and modify for personal and educational projects.
